@@ -1,143 +1,200 @@
-from request import * 
-from lxml import html 
-import re 
-import json 
-from urllib.parse import urljoin
+import json
+import re
+from urllib.parse import quote, urljoin, urlparse
+
+from lxml import html
+
+from request import pl_request, request
+
+MAIN_URL = "https://www.zomato.com/"
+
+
+class ScrapeError(Exception):
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status = status
+
+
+def read_state(data):
+    """Return window.__PRELOADED_STATE__ from a page."""
+    for script in html.fromstring(data).xpath("//script/text()"):
+        if "window.__PRELOADED_STATE__" in script[:1000]:
+            match = re.search(r'JSON\.parse\("(.*)"\)', script)
+            if match:
+                # decode the string literal; keeps symbols such as the rupee sign
+                return json.loads(json.loads(f'"{match.group(1)}"'))
+    raise ScrapeError(422, "Page data not found")
+
+
 def get_page_json(url):
     data = request(url)
-    tree = html.fromstring(data)
-    script = tree.xpath("//script/text()")
-    for s in script:
-        if 'window.__PRELOADED_STATE__' in s[:1000]:
-            match = re.search(r'JSON\.parse\("(.*)"\)', s)
-            json_str = match.group(1)
-            json_str = json_str.encode().decode('unicode_escape')
+    if not data:
+        raise ScrapeError(502, "Could not fetch restaurant page")
+    return read_state(data)
+
+
+def parse_restaurant(result):
+    """One restaurant card of the listing page."""
+    info = result.get("info") or {}
+    rating = info.get("rating") or {}
+    ratings = (info.get("ratingNew") or {}).get("ratings") or {}
+    dining = ratings.get("DINING") or {}
+    delivery = ratings.get("DELIVERY") or {}
+    locality = info.get("locality") or {}
+    order = result.get("order") or {}
+    link = (order.get("actionInfo") or {}).get("clickUrl") or (result.get("cardAction") or {}).get("clickUrl")
+
+    return {
+        "res_id": info.get("resId"),
+        "name": info.get("name"),
+        "url": urljoin(MAIN_URL, link) if link else None,
+        "image": (info.get("image") or {}).get("url") or None,
+        "featured_image": (info.get("o2FeaturedImage") or {}).get("url") or None,
+        "rating": rating.get("aggregate_rating"),
+        "rating_text": rating.get("rating_subtitle"),
+        "votes": rating.get("votes"),
+        "delivery_rating": delivery.get("rating") or None,
+        "delivery_reviews": delivery.get("reviewCount"),
+        "dining_rating": dining.get("rating") or None,
+        "dining_reviews": dining.get("reviewCount"),
+        "cost_for_two": (info.get("cft") or {}).get("text"),
+        "cost_for_one": (info.get("cfo") or {}).get("text"),
+        "cuisines": [c.get("name") for c in info.get("cuisine") or []],
+        "locality": locality.get("name"),
+        "address": locality.get("address"),
+        "timing": (info.get("timing") or {}).get("text") or None,
+        "delivery_time": order.get("deliveryTime"),
+        "distance": result.get("distance"),
+        "offers": [o.get("text") for o in result.get("bulkOffers") or []],
+        "is_serviceable": order.get("isServiceable"),
+        "online_ordering": order.get("hasOnlineOrdering"),
+        "is_promoted": result.get("isPromoted"),
+    }
+
+
+def get_pl_links(location, dish_name):
+    if not all(re.fullmatch(r"[a-z0-9-]+", v) for v in (location, dish_name)):
+        raise ScrapeError(400, "Invalid location or dish")
+    data = pl_request(location, dish_name)
+    if not data:
+        raise ScrapeError(502, "Empty listing page")
+
+    pages = read_state(data).get("pages") or {}
+    for page in (pages.get("search") or {}).values():
+        sections = page.get("sections") if isinstance(page, dict) else None
+        if sections and sections.get("SECTION_SEARCH_RESULT"):
             break
+    else:
+        raise ScrapeError(422, "No restaurants found")
 
-    resturant_response = json.loads(json_str)
+    restaurants = [parse_restaurant(r) for r in sections["SECTION_SEARCH_RESULT"]
+                   if r.get("type") == "restaurant"]
+    meta = (sections.get("SECTION_SEARCH_META_INFO") or {}).get("searchMetaData") or {}
+    return {
+        "heading": (sections.get("SECTION_BASIC_INFO") or {}).get("pageHeading"),
+        "total_results": meta.get("totalResults"),
+        "has_more": meta.get("hasMore"),
+        "count": len(restaurants),
+        "restaurants": restaurants,
+    }
 
-    return resturant_response     
+
+def restaurant_path(url):
+    """Accept only Zomato restaurant URLs and return the clean path."""
+    parts = urlparse(url)
+    if parts.scheme != "https" or parts.netloc not in ("www.zomato.com", "zomato.com"):
+        raise ScrapeError(400, "Only https://www.zomato.com URLs are allowed")
+    path = re.sub(r"/(order|info|menu|photos|reviews|book)$", "", parts.path.strip("/"))
+    if "/" not in path:
+        raise ScrapeError(400, "Not a restaurant URL")
+    return path
+
+
+def get_api(path, tab):
+    """Order / photos / menu call. A failure here does not fail the whole PDP."""
+    try:
+        url = (f"{MAIN_URL}webroutes/getPage?page_url={quote(f'{path}/{tab}', safe='/')}"
+               "&location=&isMobile=0")
+        return json.loads(request(url)) or {}
+    except Exception as e:
+        print(f"{tab} api failed: {e}")
+        return {}
+
+
+def parse_order(response, sections, dining_rating):
+    order = (response.get("page_data") or {}).get("order") or {}
+    menus = (order.get("menuList") or {}).get("menus") or []
+    if not menus:
+        return None
+
+    menu_list = []
+    for menu_data in menus:
+        items = []
+        for category in menu_data["menu"].get("categories", []):
+            for item_data in category["category"].get("items", []):
+                item = item_data["item"]
+                items.append({"name": item.get("name"), "description": item.get("desc"),
+                              "imageurl": item.get("item_image_url")})
+        menu_list.append({"menu_name": menu_data["menu"].get("name"), "items": items})
+
+    header = sections.get("SECTION_RES_HEADER_DETAILS") or {}
+    contact = sections.get("SECTION_RES_CONTACT") or {}
+    return {
+        "address": contact.get("address"),
+        "pincode": contact.get("zipcode"),
+        "phone_no": (contact.get("phoneDetails") or {}).get("phoneStr"),
+        "map_url": contact.get("static_map_url"),
+        "lng": contact.get("longitude"),
+        "lat": contact.get("latitude"),
+        "cusine": [c.get("name") for c in header.get("CUISINES") or []] or None,
+        "dining_rating": dining_rating,
+        "menu_list": menu_list,
+    }
 
 
 def parser(url):
-    orders_result = None
-    #overview request
+    path = restaurant_path(url)
+    pages = get_page_json(MAIN_URL + path).get("pages") or {}
+    current = pages.get("current") or {}
+    res_id = current.get("resId")
+    restaurant = (pages.get("restaurant") or {}).get(str(res_id)) or {}
+    sections = restaurant.get("sections")
+    if not sections:
+        raise ScrapeError(422, "Restaurant details not found")
 
-    page_json = get_page_json(url)
-    main_url = 'https://www.zomato.com/'
+    basic = sections.get("SECTION_BASIC_INFO") or {}
+    rating = basic.get("rating") or {}
+    dining = ((basic.get("rating_new") or {}).get("ratings") or {}).get("DINING") or {}
+    timing = (basic.get("timing") or {}).get("customised_timings") or {}
+
+    # photos
+    photos = get_api(path, "photos")
+    gallery = ((photos.get("page_data") or {}).get("sections") or {}).get("SECTION_GALLERY_PHOTOS") or {}
+    image_map = (photos.get("entities") or {}).get("IMAGES") or {}
     images = []
-    if page_json.get('pages'):
-        outlet = page_json.get('pages').get('current').get('pageTitle')
-        res_id = page_json.get('pages').get('current').get('resId')
-        page_url = page_json.get('pages').get('current').get('canonicalUrl')
+    for entity in gallery.get("entities") or []:
+        if entity.get("entity_type") == "IMAGES":
+            for image_id in entity.get("entity_ids") or []:
+                image = image_map.get(str(image_id)) or {}
+                if image.get("url"):
+                    images.append(image["url"])
 
-        res_data_path = page_json.get('pages').get('restaurant').get(str(res_id)).get('sections')
-
-        basic_info_path = res_data_path.get('SECTION_BASIC_INFO')
-
-        rating = float(basic_info_path.get('rating').get('aggregate_rating',0)) or 0
-        votes = int(basic_info_path.get('rating').get('votes',0)) or 0
-        dining_rating = basic_info_path.get('rating_new').get('ratings').get('DINING').get('rating',0) or 0
-        review_count = basic_info_path.get('rating_new').get('ratings').get('DINING').get('reviewCount',0) or 0
-        open_status = basic_info_path.get('res_status_text') or None
-        timing = basic_info_path.get('timing').get('customised_timings').get('opening_hours') or None
-
-
-    # order api 
-
-    order_url = f"https://www.zomato.com/webroutes/getPage?page_url={url.split('https://www.zomato.com/')[1]}/order&location=&isMobile=0"    
-    order_api_response = request(order_url)
-    order_api_response = json.loads(order_api_response)
-    if order_api_response.get('page_data'):
-
-        header_detaile = res_data_path.get('SECTION_RES_HEADER_DETAILS')
-        cusine = [i.get('name') for i in header_detaile.get('CUISINES')] or None
-
-        contanct_details = res_data_path.get('SECTION_RES_CONTACT')
-        pincode = contanct_details.get('zipcode') or None
-        lat = contanct_details.get('latitude') or None
-        lng = contanct_details.get('longitude') or None
-        map_url = contanct_details.get('static_map_url') or None
-        address = contanct_details.get('address') or None
-        phone_no =contanct_details.get('phoneDetails').get('phoneStr') or None
-
-
-        menu_main_path = (
-            (order_api_response.get('page_data') or {})
-            .get('order') or {}
-        )
-
-        menu_main_path = (menu_main_path.get('menuList') or {}).get('menus') or []
-        menu_list = []
-
-        for menu_data in menu_main_path:
-            menu_name = menu_data["menu"]["name"]
-            menu_dict = {
-                "menu_name": menu_name,
-                "items": []
-            }
-            categories = menu_data["menu"].get("categories", [])
-            for category_data in categories:
-                items = category_data["category"].get("items", [])
-                for item_data in items:
-                    item = item_data["item"]
-                    menu_dict["items"].append({
-                        "name": item.get("name"),
-                        "description": item.get("desc"),
-                        "imageurl": item.get("item_image_url")
-                    })
-            menu_list.append(menu_dict)
-
-            orders_result = {
-                'address':address,
-                'pincode':pincode,
-                'phone_no':phone_no,
-                'map_url':map_url,
-                'lng':lng,
-                'lat':lat,
-                'cusine':cusine,
-                'dining_rating':dining_rating,
-                "menu_list":menu_list
-            }
-
-    #photo api
-    photo_url = f"https://www.zomato.com/webroutes/getPage?page_url={url.split('https://www.zomato.com/')[1]}/photos&location=&isMobile=0"    
-    photos_request = request(photo_url)
-    photos_request = json.loads(photos_request)
-
-    if photos_request.get('page_data').get('sections'):
-        photo_path =photos_request.get('page_data').get('sections')
-        image_ids = photo_path.get('SECTION_GALLERY_PHOTOS').get('entities')
-        main_img_path = photos_request.get('entities').get('IMAGES')
-        for i in image_ids:
-            if i.get('entity_type') == 'IMAGES':
-                ids = i.get('entity_ids')
-                for id in ids:
-                    images.append(main_img_path.get(id).get('url'))
-
-    #menu api 
-    menu_items = []
-    menu_url = f"https://www.zomato.com/webroutes/getPage?page_url={url.split('https://www.zomato.com/')[1]}/menu&location=&isMobile=0"    
-    menu_api_response = request(menu_url)
-    menu_api_response = json.loads(menu_api_response)
-    if menu_api_response.get('page_data').get('sections'):
-        menu_path =menu_api_response.get('page_data').get('sections').get('SECTION_IMAGE_MENU').get('menuItems')
-        for m in menu_path:
-            menu_items.append({
-                'label':m.get('label'),
-                'pages_images':[i.get('url') for i in m.get('pages')]
-            })
+    # menu images
+    menu = get_api(path, "menu")
+    image_menu = ((menu.get("page_data") or {}).get("sections") or {}).get("SECTION_IMAGE_MENU") or {}
+    menu_items = [{"label": m.get("label"), "pages_images": [p.get("url") for p in m.get("pages") or []]}
+                  for m in image_menu.get("menuItems") or []]
 
     return {
-        'outlet':outlet,
-        'res_id':res_id,
-        'page_url':page_url,
-        'rating':rating,
-        'votes':votes,
-        'review_count':review_count,
-        'open':open_status,
-        'timing':timing,
-        'images':images or None,
-        'order':orders_result or None,
-        'menu_items':menu_items or None
-    }  
+        "outlet": current.get("pageTitle"),
+        "res_id": res_id,
+        "page_url": current.get("canonicalUrl"),
+        "rating": float(rating.get("aggregate_rating") or 0),
+        "votes": int(rating.get("votes") or 0),
+        "review_count": dining.get("reviewCount") or 0,
+        "open": basic.get("res_status_text"),
+        "timing": timing.get("opening_hours"),
+        "images": images or None,
+        "order": parse_order(get_api(path, "order"), sections, dining.get("rating") or 0),
+        "menu_items": menu_items or None,
+    }
